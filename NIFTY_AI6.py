@@ -246,7 +246,7 @@ def make_decision_and_update(symbol, model):
     
     return model
 
-def fetch_historical_data(symbol, period="1y", interval="1d"):
+def fetch_historical_data(symbol, period="60y", interval="1d"):
     """
     Fetch historical data for a given symbol.
     Change interval to '1d' to fetch daily data instead of minute data.
@@ -287,7 +287,7 @@ def perform_backtest_cross_validation(symbol, model, cv_splits=5):
         logging.info(f"Performing backtest cross-validation for {symbol}.")
         
         # Fetch historical data for backtesting
-        data = fetch_historical_data(symbol, period="1y", interval="1d")  # 1 year of data
+        data = fetch_historical_data(symbol, period="60y", interval="1d")  # 1 year of data
         if data is None or data.empty:
             logging.error("Insufficient data for backtesting.")
             return None
