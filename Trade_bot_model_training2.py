@@ -22,12 +22,13 @@ def get_nifty50_data():
 def add_technical_indicators(df):
     df['SMA_50'] = df['Close'].rolling(window=50).mean()
     df['SMA_200'] = df['Close'].rolling(window=200).mean()
-    df['MACD'] = ta.trend.MACD(df['Close'].squeeze()).macd().values.flatten()
-    df['RSI'] = ta.momentum.RSIIndicator(df['Close'].squeeze()).rsi().values.flatten()
+    df['MACD'] = ta.trend.MACD(df['Close'].squeeze()).macd()
+    df['RSI'] = ta.momentum.RSIIndicator(df['Close'].squeeze()).rsi()
     bb = ta.volatility.BollingerBands(df['Close'].squeeze())
-    df['Upper_Band'] = bb.bollinger_hband().values.flatten()
-    df['Middle_Band'] = bb.bollinger_mavg().values.flatten()
-    df['Lower_Band'] = bb.bollinger_lband().values.flatten()
+
+    df['Upper_Band'] = bb.bollinger_hband()
+    df['Middle_Band'] = bb.bollinger_mavg()
+    df['Lower_Band'] = bb.bollinger_lband()
     
     for lag in range(1, 6):
         df[f'Close_Lag_{lag}'] = df['Close'].shift(lag)
@@ -42,7 +43,6 @@ def normalize_data(df):
     return df, scaler
 
 # Create sequences for LSTM
-# Function to create LSTM sequences
 def create_sequences(data, sequence_length):
     sequences, labels = [], []
     for i in range(len(data) - sequence_length):
@@ -54,7 +54,7 @@ def create_sequences(data, sequence_length):
 df_raw = get_nifty50_data()
 df = add_technical_indicators(df_raw.copy())  # Only apply once
 
-# Step 1: Normalize Data (Only Training Data)
+# Step 1: Normalize Data
 scaler = MinMaxScaler()
 train_size = int(len(df) * 0.8)
 
@@ -69,7 +69,7 @@ test_data = df[train_size:].values
 X_train, y_train = create_sequences(train_data, sequence_length)
 X_test, y_test = create_sequences(test_data, sequence_length)
 
-# Prepare XGBoost Data (No Sequential Processing)
+# Prepare XGBoost Data
 X_train_xgb = df.iloc[:train_size].drop(columns=['Close']).values
 y_train_xgb = df.iloc[:train_size]['Close'].values
 X_test_xgb = df.iloc[train_size:].drop(columns=['Close']).values
@@ -102,28 +102,10 @@ random_search.fit(X_train_xgb, y_train_xgb)
 
 # Best Model After Tuning
 best_model_xgb = random_search.best_estimator_
-target_col = ('Close', '^NSEI')  # Define target column as a tuple
 
-X_train_xgb = df.drop(columns=[target_col]).iloc[:train_size]  
-y_train_xgb = df[target_col].iloc[:train_size]
-X_test_xgb = df.drop(columns=[target_col]).iloc[train_size:]
-y_test_xgb = df[target_col].iloc[train_size:]
-
-
+# Train Final XGBoost Model
 best_model_xgb.fit(X_train_xgb, y_train_xgb)
-
-# Make Predictions
 y_pred_xgb = best_model_xgb.predict(X_test_xgb)
-df.columns = ['_'.join(col).strip() if isinstance(col, tuple) else col for col in df.columns]
-print(df.columns)  # Check the new column names
-
-feature_names = df.drop(columns=['Close_^NSEI']).columns  # Exclude target column
-  # Exclude target column
-# Plot Feature Importance again
-plt.figure(figsize=(8, 6))
-plot_importance(best_model_xgb)
-plt.show()
-
 
 # Build LSTM Model
 def build_lstm_model(sequence_length, feature_count):
@@ -149,26 +131,29 @@ def rescale_predictions(y_pred, y_test, df, scaler):
     return y_pred_rescaled, y_test_rescaled
 
 y_pred_lstm_rescaled, y_test_rescaled = rescale_predictions(y_pred_lstm, y_test, df, scaler)
-y_pred_xgb_rescaled = y_pred_xgb  
 
-print("XGBoost Predictions (First 10):", y_pred_xgb_rescaled[:10])
-print("LSTM Predictions (First 10):", y_pred_lstm_rescaled[:10])
-print("Actual Prices (First 10):", y_test_rescaled[:10])
+# Ensure XGBoost and LSTM Predictions Are the Same Length
+min_len = min(len(y_test_rescaled), len(y_pred_xgb))
+y_test_rescaled = y_test_rescaled[:min_len]
+y_pred_xgb = y_pred_xgb[:min_len]
 
-mae_lstm = mean_absolute_error(y_test_rescaled, y_pred_lstm_rescaled)
-mse_lstm = mean_squared_error(y_test_rescaled, y_pred_lstm_rescaled)
+# Evaluation
+mae_lstm = mean_absolute_error(y_test_rescaled, y_pred_lstm_rescaled[:min_len])
+mse_lstm = mean_squared_error(y_test_rescaled, y_pred_lstm_rescaled[:min_len])
 rmse_lstm = np.sqrt(mse_lstm)
-print(f"LSTM - MAE: {mae_lstm}, MSE: {mse_lstm}, RMSE: {rmse_lstm}")
 
-mae_xgb = mean_absolute_error(y_test_rescaled, y_pred_xgb_rescaled)
-mse_xgb = mean_squared_error(y_test_rescaled, y_pred_xgb_rescaled)
+mae_xgb = mean_absolute_error(y_test_rescaled, y_pred_xgb)
+mse_xgb = mean_squared_error(y_test_rescaled, y_pred_xgb)
 rmse_xgb = np.sqrt(mse_xgb)
+
+print(f"LSTM - MAE: {mae_lstm}, MSE: {mse_lstm}, RMSE: {rmse_lstm}")
 print(f"XGBoost - MAE: {mae_xgb}, MSE: {mse_xgb}, RMSE: {rmse_xgb}")
 
+# Plot Results
 plt.figure(figsize=(12,5))
 plt.plot(y_test_rescaled, label='Actual Prices', color='blue')
-plt.plot(y_pred_lstm_rescaled, label='Predicted Prices (LSTM)', linestyle='dashed', color='red')
-plt.plot(y_pred_xgb_rescaled, label='Predicted Prices (XGBoost)', linestyle='dotted', color='green')
+plt.plot(y_pred_lstm_rescaled[:min_len], label='Predicted Prices (LSTM)', linestyle='dashed', color='red')
+plt.plot(y_pred_xgb, label='Predicted Prices (XGBoost)', linestyle='dotted', color='green')
 plt.title("NIFTY 50 - Actual vs. Predicted Prices")
 plt.xlabel("Time")
 plt.ylabel("NIFTY 50 Close Price")

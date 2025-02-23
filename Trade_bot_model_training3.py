@@ -8,11 +8,11 @@ from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout, Bidirectional, BatchNormalization
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 import xgboost as xgb
-from sklearn.model_selection import TimeSeriesSplit
 import matplotlib.pyplot as plt
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from scipy.stats import zscore
 
+# Fetch NIFTY 50 Data
 def get_nifty50_data():
     try:
         df = yf.download('^NSEI', start='1994-01-01', end='2025-02-21', interval='1d')
@@ -22,49 +22,55 @@ def get_nifty50_data():
         print(f"Error downloading data: {e}")
         return None
 
+# Add Technical Indicators
 def add_technical_indicators(df):
-    # Use pandas Series directly from DataFrame
     close = df['Close']
     high = df['High']
     low = df['Low']
     volume = df['Volume']
     
-    # Price-based indicators
     df['SMA_20'] = close.rolling(window=20).mean()
     df['EMA_50'] = close.ewm(span=50, adjust=False).mean()
     
-    # MACD fix
-    macd_indicator = ta.trend.MACD(close)
-    df['MACD'] = macd_indicator.macd()
+    ema_fast = close.ewm(span=12, adjust=False).mean()
+    ema_slow = close.ewm(span=26, adjust=False).mean()
+    df['MACD'] = ema_fast - ema_slow
     
-    df['RSI'] = ta.momentum.RSIIndicator(close).rsi()
+    delta = close.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    df['RSI'] = 100 - (100 / (1 + rs))
     
-    # Volatility indicators
-    bb = ta.volatility.BollingerBands(close)
-    df['BB_Width'] = (bb.bollinger_hband() - bb.bollinger_lband()) / bb.bollinger_mavg()
-    df['ATR'] = ta.volatility.AverageTrueRange(high, low, close).average_true_range()
+    window = 20
+    sma = close.rolling(window=window).mean()
+    rolling_std = close.rolling(window=window).std()
+    df['BB_Width'] = (4 * rolling_std) / sma
     
-    # Volume indicators
+    high_low = high - low
+    high_close = (high - close.shift(1)).abs()
+    low_close = (low - close.shift(1)).abs()
+    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    df['ATR'] = true_range.rolling(window=14).mean()
+    
     df['OBV'] = ta.volume.OnBalanceVolumeIndicator(close, volume).on_balance_volume()
-    
-    # Momentum indicators
     df['ROC'] = ta.momentum.ROCIndicator(close).roc()
     
-    # Lagged features with returns
     for lag in range(1, 4):
         df[f'Return_Lag_{lag}'] = close.pct_change(periods=lag).shift(lag)
     
-    # Remove outliers using z-score on numerical columns only
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     df = df[(np.abs(zscore(df[numeric_cols])) < 3).all(axis=1)]
     
     return df.dropna()
 
+# Data Preprocessing
 def preprocess_data(df):
     scaler = MinMaxScaler(feature_range=(0, 1))
     scaled_data = scaler.fit_transform(df)
     return scaled_data, scaler
 
+# Create Sequences for LSTM
 def create_sequences(data, seq_length, target_col_idx=3):
     X, y = [], []
     for i in range(len(data) - seq_length):
@@ -72,6 +78,7 @@ def create_sequences(data, seq_length, target_col_idx=3):
         y.append(data[i + seq_length, target_col_idx])
     return np.array(X), np.array(y)
 
+# Build LSTM Model
 def build_lstm_model(sequence_length, feature_count):
     model = Sequential([
         Bidirectional(LSTM(128, return_sequences=True, kernel_regularizer=tf.keras.regularizers.l2(0.01)),
@@ -88,6 +95,7 @@ def build_lstm_model(sequence_length, feature_count):
     model.compile(optimizer=optimizer, loss='mse')
     return model
 
+# Train XGBoost Model
 def train_xgb_model(X_train, y_train, X_test):
     xgb_model = xgb.XGBRegressor(
         objective='reg:squarederror',
@@ -105,12 +113,14 @@ def train_xgb_model(X_train, y_train, X_test):
     xgb_model.fit(X_train_flat, y_train)
     return xgb_model, X_test_flat
 
-# Main execution
+# Main Execution
 df_raw = get_nifty50_data()
 if df_raw is None:
     raise ValueError("Failed to load data")
 
 df = add_technical_indicators(df_raw.copy())
+df = df.reset_index(drop=True)  # Fix indexing issues
+
 scaled_data, scaler = preprocess_data(df)
 
 sequence_length = 60
@@ -140,11 +150,12 @@ y_pred_lstm = lstm_model.predict(X_test)
 y_pred_xgb = xgb_model.predict(X_test_flat)
 y_pred_ensemble = 0.6 * y_pred_lstm.flatten() + 0.4 * y_pred_xgb
 
+# Rescale Predictions
 def rescale_predictions(y_pred, y_test, scaler, feature_dim):
     dummy = np.zeros((len(y_pred), feature_dim))
     dummy[:, 3] = y_pred
     y_pred_rescaled = scaler.inverse_transform(dummy)[:, 3]
-    
+
     dummy = np.zeros((len(y_test), feature_dim))
     dummy[:, 3] = y_test
     y_test_rescaled = scaler.inverse_transform(dummy)[:, 3]
@@ -154,6 +165,7 @@ y_pred_lstm_rescaled, y_test_rescaled = rescale_predictions(y_pred_lstm.flatten(
 y_pred_xgb_rescaled, _ = rescale_predictions(y_pred_xgb, y_test, scaler, df.shape[1])
 y_pred_ensemble_rescaled, _ = rescale_predictions(y_pred_ensemble, y_test, scaler, df.shape[1])
 
+# Print Metrics
 def print_metrics(y_true, y_pred, model_name):
     mae = mean_absolute_error(y_true, y_pred)
     mse = mean_squared_error(y_true, y_pred)
@@ -165,6 +177,7 @@ print_metrics(y_test_rescaled, y_pred_lstm_rescaled, "LSTM")
 print_metrics(y_test_rescaled, y_pred_xgb_rescaled, "XGBoost")
 print_metrics(y_test_rescaled, y_pred_ensemble_rescaled, "Ensemble")
 
+# Plot Predictions
 plt.figure(figsize=(15, 7))
 plt.plot(y_test_rescaled, label='Actual Prices', color='blue')
 plt.plot(y_pred_lstm_rescaled, label='LSTM Predictions', color='red', alpha=0.7)
@@ -173,16 +186,6 @@ plt.plot(y_pred_ensemble_rescaled, label='Ensemble Predictions', color='purple',
 plt.title("NIFTY 50 Price Prediction")
 plt.xlabel("Time")
 plt.ylabel("Price")
-plt.legend()
-plt.grid(True)
-plt.show()
-
-plt.figure(figsize=(10, 5))
-plt.plot(history.history['loss'], label='Training Loss')
-plt.plot(history.history['val_loss'], label='Validation Loss')
-plt.title('Model Loss During Training')
-plt.xlabel('Epoch')
-plt.ylabel('Loss')
 plt.legend()
 plt.grid(True)
 plt.show()
