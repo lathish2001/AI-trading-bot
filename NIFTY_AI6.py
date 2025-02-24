@@ -62,7 +62,7 @@ def prepare_data_for_prediction(symbol, model):
     if data is None:
         logging.error(f"Failed to fetch real-time data for {symbol}.")
         return None
-    required_features = model.feature_names_in_  # Retrieve expected feature names
+    required_features = model.feature_names_in_ # Retrieve expected feature names
     for feature in required_features:
         if feature not in data.columns:
             logging.warning(f"Feature {feature} missing. Adding default value (0).")
@@ -234,7 +234,7 @@ def make_decision_and_update(symbol, model):
     if data is None or len(data) <= 1:
         logging.warning(f"Not enough data to compare prediction for {symbol}.")
         return model
-
+    time.sleep(60)
     # Logic to check if the prediction was correct
     actual_outcome = 'Buy' if data['Close'].iloc[-1] > data['Close'].iloc[-2] else 'Sell'
 
