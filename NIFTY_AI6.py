@@ -246,7 +246,7 @@ def make_decision_and_update(symbol, model):
     
     return model
 
-def fetch_historical_data(symbol, period="1y", interval="1d"):
+def fetch_historical_data(symbol, period="60y", interval="1d"):
     """
     Fetch historical data for a given symbol.
     Change interval to '1d' to fetch daily data instead of minute data.

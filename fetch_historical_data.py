@@ -1,4 +1,9 @@
 import yfinance as yf
+import logging
+
+import data_quality_features
+
+data_quality_feature = data_quality_features()
 
 def fetch_data(symbol):
     """
@@ -57,7 +62,7 @@ def fetch_historical_data(symbol, period="1y", interval="1d"):
             return None
         if isinstance(data.columns, pd.MultiIndex):
             data.columns = data.columns.get_level_values(0)
-        data = add_technical_indicators(data)  # Add indicators to the data
+        data = data_quality_feature.add_technical_indicators(data)  # Add indicators to the data
         return data
     except Exception as e:
         logging.error(f"Error fetching data for {symbol}: {e}")
