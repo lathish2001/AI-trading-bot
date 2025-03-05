@@ -67,6 +67,10 @@ def add_technical_indicators(df):
     df['Upper_Band'] = bb.bollinger_hband()
     df['Lower_Band'] = bb.bollinger_lband()
     
+    # Additional rolling features
+    df['SMA_20'] = df['Close'].rolling(window=20).mean()
+    df['Volatility_20'] = df['Close'].rolling(window=20).std()
+    
     # Create lag features for 'Close'
     for lag in range(1, 6):
         df[f'Close_Lag_{lag}'] = df['Close'].shift(lag)
@@ -99,7 +103,7 @@ df_normalized, scaler = normalize_data(df_features)
 print("Effective data shape:", df_normalized.shape)
 
 # =============================================================================
-# 4. Create Sequences for Time Series
+# 4. LSTM Pipeline: Create Sequences for Time Series
 # =============================================================================
 def create_sequences(data, sequence_length):
     sequences, labels = [], []
@@ -109,32 +113,53 @@ def create_sequences(data, sequence_length):
         labels.append(data[i + sequence_length, 0])
     return np.array(sequences), np.array(labels)
 
-# Adjust sequence_length if needed (set to 30 here for more sequences)
+# Set sequence length for LSTM
 sequence_length = 30
-train_size = int(len(df_normalized) * 0.8)
-
-train_data = df_normalized.values[:train_size]
-test_data  = df_normalized.values[train_size:]
-X_train, y_train = create_sequences(train_data, sequence_length)
-X_test, y_test   = create_sequences(test_data, sequence_length)
-
-# For XGBoost, we use the same scaled data and sequences
-X_train_xgb, y_train_xgb = create_sequences(train_data, sequence_length)
-X_test_xgb, y_test_xgb   = create_sequences(test_data, sequence_length)
-
-# Check if sequences exist
-if X_test_xgb.size == 0:
-    raise Exception("No sequences created for XGBoost test data. Check your data length and sequence_length.")
-
-# Flatten sequences for XGBoost: (samples, timesteps, features) -> (samples, timesteps*features)
-X_train_xgb = X_train_xgb.reshape(X_train_xgb.shape[0], -1)
-X_test_xgb  = X_test_xgb.reshape(X_test_xgb.shape[0], -1)
+train_size_lstm = int(len(df_normalized) * 0.8)
+train_data_lstm = df_normalized.values[:train_size_lstm]
+test_data_lstm  = df_normalized.values[train_size_lstm:]
+X_train, y_train = create_sequences(train_data_lstm, sequence_length)
+X_test, y_test   = create_sequences(test_data_lstm, sequence_length)
+print("LSTM X_train shape:", X_train.shape)  # Expected: (num_samples, 30, num_features)
 
 # =============================================================================
-# 5. XGBoost Hyperparameter Tuning using Optuna
+# 5. XGBoost Pipeline: Build Lag Features
+# =============================================================================
+def build_xgb_features(df, max_lag=10):
+    data = df.copy()
+    for lag in range(1, max_lag + 1):
+        data[f'Close_Lag_{lag}'] = data['Close'].shift(lag)
+    # Optionally, add rolling statistics here
+    data.dropna(inplace=True)
+    return data
+
+df_xgb = build_xgb_features(df_normalized, max_lag=10)
+train_size_xgb = int(len(df_xgb) * 0.8)
+X_xgb = df_xgb.drop('Close', axis=1).values  # Features for XGBoost
+y_xgb = df_xgb['Close'].values              # Target for XGBoost
+
+print("XGBoost feature matrix shape:", X_xgb.shape)
+
+# =============================================================================
+# 6. Split XGBoost Data into Train, Validation, and Test
+# =============================================================================
+n = len(X_xgb)
+train_size = int(0.6 * n)
+valid_size = int(0.2 * n)
+X_train_xgb = X_xgb[:train_size]
+y_train_xgb = y_xgb[:train_size]
+X_valid = X_xgb[train_size:train_size + valid_size]
+y_valid = y_xgb[train_size:train_size + valid_size]
+X_test_xgb = X_xgb[train_size + valid_size:]
+y_test_xgb = y_xgb[train_size + valid_size:]
+print("X_train_xgb shape:", X_train_xgb.shape)
+print("X_valid shape:", X_valid.shape)
+print("X_test_xgb shape:", X_test_xgb.shape)
+
+# =============================================================================
+# 7. XGBoost Hyperparameter Tuning using Optuna
 # =============================================================================
 def objective(trial):
-    # Define hyperparameter search space
     param = {
         'objective': 'reg:squarederror',
         'n_estimators': trial.suggest_int('n_estimators', 100, 500),
@@ -146,18 +171,14 @@ def objective(trial):
         'min_child_weight': trial.suggest_int('min_child_weight', 1, 10),
         'gamma': trial.suggest_float('gamma', 0, 0.5)
     }
-    
     model = xgb.XGBRegressor(**param, random_state=42)
-    # Fit model (without early stopping for compatibility)
     model.fit(X_train_xgb, y_train_xgb)
-    y_pred = model.predict(X_test_xgb)
-    mae = mean_absolute_error(y_test_xgb, y_pred)
+    y_pred = model.predict(X_valid)
+    mae = mean_absolute_error(y_valid, y_pred)
     return mae
 
-# Run the Optuna study
 study = optuna.create_study(direction='minimize')
-study.optimize(objective, n_trials=20)
-
+study.optimize(objective, n_trials=50)
 print("Best trial:")
 best_trial = study.best_trial
 print("  MAE: {}".format(best_trial.value))
@@ -169,15 +190,20 @@ for key, value in best_trial.params.items():
 best_params = best_trial.params
 best_params['objective'] = 'reg:squarederror'
 best_model_xgb = xgb.XGBRegressor(**best_params, random_state=42)
-best_model_xgb.fit(X_train_xgb, y_train_xgb)
+# Use early stopping if supported, otherwise omit:
+try:
+    best_model_xgb.fit(
+        X_train_xgb, y_train_xgb,
+        eval_set=[(X_valid, y_valid)],
+        early_stopping_rounds=50,
+        verbose=False
+    )
+except TypeError:
+    best_model_xgb.fit(X_train_xgb, y_train_xgb)
 y_pred_xgb = best_model_xgb.predict(X_test_xgb)
 
-# Optionally, save the best XGBoost model for real-time use:
-# import joblib
-# joblib.dump(best_model_xgb, "optimized_xgboost_model.pkl")
-
 # =============================================================================
-# 6. LSTM Model Building, Training, and Early Stopping
+# 8. LSTM Model Building, Training, and Early Stopping
 # =============================================================================
 def build_lstm_model(sequence_length, feature_count):
     model = Sequential([
@@ -202,16 +228,18 @@ history = model_lstm.fit(
     verbose=1,
     callbacks=[early_stop]
 )
+print(f"LSTM model input shape training: {model_lstm.input_shape}")
+print(f"Columns in model_istm training: {list(model_lstm.columns)}")    
 y_pred_lstm = model_lstm.predict(X_test)
-# Optionally, save the LSTM model:
-# model_lstm.save("lstm_model.h5")
+#model_lstm.save("lstm_model_version_2.h5")
+
 
 # =============================================================================
-# 7. Rescale Predictions Back to Original Scale
+# 9. Rescale Predictions Back to Original Scale
 # =============================================================================
 def rescale_predictions(y_pred, y_true, df, scaler):
     n_features = df.shape[1]
-    # Create full arrays by appending zeros for the remaining features
+    # Append zeros for remaining features to allow inverse scaling
     y_pred_full = np.hstack((y_pred.reshape(-1, 1), np.zeros((y_pred.shape[0], n_features - 1))))
     y_true_full = np.hstack((y_true.reshape(-1, 1), np.zeros((y_true.shape[0], n_features - 1))))
     y_pred_rescaled = scaler.inverse_transform(y_pred_full)[:, 0]
@@ -219,28 +247,29 @@ def rescale_predictions(y_pred, y_true, df, scaler):
     return y_pred_rescaled, y_true_rescaled
 
 y_pred_lstm_rescaled, y_test_rescaled = rescale_predictions(y_pred_lstm, y_test, df_normalized, scaler)
-y_pred_xgb_rescaled, y_test_rescaled  = rescale_predictions(y_pred_xgb, y_test, df_normalized, scaler)
+y_pred_xgb_rescaled, y_test_xgb_rescaled = rescale_predictions(y_pred_xgb, y_test_xgb, df_normalized, scaler)
 
 # =============================================================================
-# 8. Evaluation and Plotting
+# 10. Evaluation and Plotting
 # =============================================================================
-print("XGBoost Predictions (First 10):", y_pred_xgb_rescaled[:10])
-print("LSTM Predictions (First 10):", y_pred_lstm_rescaled[:10])
-print("Actual Prices (First 10):", y_test_rescaled[:10])
+print("XGBoost Predictions (First 10):", y_pred_xgb_rescaled[:100])
+print("LSTM Predictions (First 10):", y_pred_lstm_rescaled[:100])
+print("Actual Prices (First 10):", y_test_rescaled[:100])
 
 mae_lstm = mean_absolute_error(y_test_rescaled, y_pred_lstm_rescaled)
 mse_lstm = mean_squared_error(y_test_rescaled, y_pred_lstm_rescaled)
 rmse_lstm = np.sqrt(mse_lstm)
 print(f"LSTM - MAE: {mae_lstm}, MSE: {mse_lstm}, RMSE: {rmse_lstm}")
 
-mae_xgb = mean_absolute_error(y_test_rescaled, y_pred_xgb_rescaled)
-mse_xgb = mean_squared_error(y_test_rescaled, y_pred_xgb_rescaled)
+mae_xgb = mean_absolute_error(y_test_xgb_rescaled, y_pred_xgb_rescaled)
+mse_xgb = mean_squared_error(y_test_xgb_rescaled, y_pred_xgb_rescaled)
 rmse_xgb = np.sqrt(mse_xgb)
 print(f"XGBoost - MAE: {mae_xgb}, MSE: {mse_xgb}, RMSE: {rmse_xgb}")
 
 plt.figure(figsize=(12, 5))
-plt.plot(y_test_rescaled, label='Actual Prices', color='blue')
+plt.plot(y_test_rescaled, label='Actual Prices (LSTM)', color='blue')
 plt.plot(y_pred_lstm_rescaled, label='Predicted Prices (LSTM)', linestyle='dashed', color='red')
+plt.plot(y_test_xgb_rescaled, label='Actual Prices (XGBoost)', color='blue', alpha=0.5)
 plt.plot(y_pred_xgb_rescaled, label='Predicted Prices (XGBoost)', linestyle='dotted', color='green')
 plt.title("NIFTY 50 - Actual vs. Predicted Prices")
 plt.xlabel("Time")
